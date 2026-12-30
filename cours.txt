@@ -1,0 +1,340 @@
+@part Penser embarqué | Ce qui change quand personne ne redémarre la machine.
+# contraintes | Les contraintes | Qu'est-ce qu'un système embarqué ?
+lead: Ta voiture contient des dizaines d'ordinateurs. Tu n'en vois aucun. Un système embarqué ne se fait remarquer que lorsqu'il tombe en panne.
+but: Transformer un besoin vague en exigences vérifiables.
+prep: Les bases du C.
+## Un ordinateur au service d'un objet
+Il fait **une** chose, dans un objet précis, sous des contraintes que ton PC ignore :
+@table Contrainte | Question à poser | Exemple
+Temps | Que se passe-t-il si la réponse arrive en retard ? | Un airbag
+Énergie | Combien de temps sans recharge ? | Un capteur en forêt
+Mémoire | Combien d'octets, au pire ? | 2 Ko
+Coût | Un euro de plus, fois 100 000 pièces ? | Un jouet
+Environnement | Froid, eau, vibrations, parasites ? | Un moteur
+Durée de vie | Qui le mettra à jour dans dix ans ? | Un compteur électrique
+Danger | Qui peut être blessé ? | Un bras robotisé
+@end
+@sim hero
+Cette barrière est le fil rouge. Fais passer une voiture pendant la fermeture. Le programme a-t-il prévu ce cas ?
+## Écrire une exigence
+« La barrière doit être rapide et sûre » ne se teste pas. Compare :
+- « La barrière s'ouvre complètement en moins de 3 s après le badge. »
+- « Si une voiture est détectée pendant la fermeture, le mouvement s'inverse en moins de 200 ms. »
+- « Si le fin de course haut n'arrive pas en 5 s, le moteur est coupé. »
+> **Une bonne exigence** contient un chiffre, une condition, et la façon de la vérifier. Et n'oublie jamais les cas **anormaux** : ils font la moitié du travail.
+## Matériel ou logiciel ?
+Une fonction peut être faite par un programme, un périphérique, ou un circuit. Le logiciel se modifie facilement. Le matériel est rapide et ne se bloque pas. **L'arrêt d'urgence est matériel**, toujours.
+? Améliore : « le capteur doit être précis ». | « L'erreur de température est inférieure à ±0,5 °C entre 0 et 50 °C, vérifiée avec un thermomètre étalonné sur 10 pièces. »
+? Pourquoi ne pas mettre un Raspberry Pi partout ? | Démarrage lent, consommation de plusieurs watts, système d'exploitation à maintenir, carte SD fragile, temps de réponse variable. Parfait pour une caméra, absurde pour une télécommande.
+# architecture | Architecture | Organiser le programme
+lead: Une boucle de 800 lignes fonctionne. Jusqu'au jour où l'on change de capteur. L'architecture sert à ce que ce jour se passe bien.
+but: Découper en couches et choisir une structure d'exécution.
+prep: Les contraintes.
+## Des couches
+@flow Application::que faire ? | Services::filtre, régulation, journal | Pilotes::comment parler au capteur | Matériel::registres et broches
+**La règle** : chaque couche ne parle qu'à celle du dessous. L'application dit « donne-moi la température », jamais « lis le registre 0x28 ». On peut alors changer le capteur sans la toucher, et **tester l'application sans la carte**.
+## Quatre structures d'exécution
+@table Structure | Pour | Limite
+Super-boucle | Petits programmes | Une fonction lente ralentit tout
+Boucle et interruptions | La plupart des projets | Partage de données délicat
+Ordonnanceur coopératif | Plusieurs rythmes réguliers | Aucune tâche ne doit bloquer
+RTOS | Beaucoup de tâches, délais stricts | Mémoire, complexité
+@end
+## Un ordonnanceur en vingt lignes
+@snippet Le cœur d'un ordonnanceur coopératif
+typedef struct { void (*f)(void); uint16_t periode; uint32_t prochain; } Tache;
+static Tache taches[] = {
+    { lire_capteurs,  10, 0 },
+    { reguler,        20, 0 },
+    { afficher,      500, 0 },
+};
+for (;;) {
+    for (uint8_t i = 0; i < 3; i++)
+        if ((int32_t)(maintenant_ms() - taches[i].prochain) >= 0) {
+            taches[i].prochain += taches[i].periode;
+            taches[i].f();                      // doit finir vite, sans jamais attendre
+        }
+    dormir();
+}
+@end
+Simple, prévisible, sans aucun problème de partage : une tâche ne coupe jamais une autre. **La condition** : la plus longue des tâches doit durer moins que la plus petite période.
+## Le budget de temps
+Additionne durée divisée par période. 2 ms toutes les 10, 3 ms toutes les 20, 30 ms toutes les 500 : $0{,}2 + 0{,}15 + 0{,}06 = 41\,\%$. Vise moins de 70 %. Mais ici, `afficher` dure 30 ms : elle fait **rater deux lectures**. Il faut la découper.
+? Où ranger le code « convertir la tension en degrés » ? | Dans le pilote : l'application manipule des degrés.
+? Un collègue met un `delay(200)` dans une tâche coopérative. Conséquence ? | Toutes les autres s'arrêtent pendant 200 ms. On remplace l'attente par une machine à états.
+@part Le C de l'embarqué | Des nombres, des octets et des pièges.
+# types | Les types | Des nombres qui débordent
+lead: Une fusée a explosé parce qu'un nombre trop grand a été rangé dans 16 bits. C'était Ariane 5, en 1996, 37 secondes après le décollage.
+but: Choisir un type et éviter les conversions cachées.
+prep: Le binaire.
+## Toujours des tailles explicites
+`int` fait 16 bits sur AVR, 32 sur ARM et sur PC. Le même programme peut marcher sur l'un et échouer sur l'autre. Utilise `uint8_t`, `int16_t`, `uint32_t`.
+@sim debord
+@code 01_types.c
+## Les trois pièges
+**1. Le calcul se fait avant l'élargissement.** `uint32_t x = secondes * 1000;` multiplie sur 16 bits, déborde, **puis** range le résultat faux dans 32 bits. Convertis un opérande d'abord.
+**2. Comparer signé et non signé.** Si l'un est `unsigned`, l'autre le devient. −5 vaut alors 65 531, et n'est plus inférieur à 10. L'option `-Wextra` te prévient.
+**3. Un `float` n'est presque jamais exact.** 0,1 n'existe pas en binaire. Ne compare jamais deux `float` avec `==`, et ne compte **jamais** le temps ou l'argent avec.
+## La méthode
+Pour chaque variable : quel est le plus petit et le plus grand nombre possible, **au pire** ? Et pour chaque calcul **intermédiaire** ?
+? `uint8_t moyenne = (a + b) / 2;` avec a = b = 200, en `uint8_t`. Résultat ? | 200, juste : a et b sont promus en `int` avant l'addition. Mais avec deux `uint16_t` à 40 000 sur AVR, le débordement est réel.
+? Un compteur de millisecondes sur 32 bits déborde après combien de temps ? Est-ce grave ? | 49,7 jours. Sans gravité si l'on écrit `maintenant - debut >= duree` en non signé.
+# memoire | La mémoire | Où vont les octets ?
+lead: La pile descend, le tas monte, les variables attendent en bas. S'ils se rencontrent, aucun message : seulement un comportement incompréhensible.
+but: Cartographier la SRAM et mesurer la pile.
+prep: Les types.
+## La carte de la SRAM
+@flow Variables::globales et statiques, taille connue | Tas::malloc, monte | Vide::ta marge | Pile::variables locales, retours, descend
+Chaque appel de fonction pose sur la pile son adresse de retour, ses variables et les registres sauvés. Une interruption s'ajoute **par-dessus**, au pire moment.
+## Mesurer, plutôt que deviner
+On **peint** la mémoire libre avec une valeur connue au démarrage. Plus tard, on compte ce qui n'a jamais été repeint.
+@code 02_memoire.c
+La récursion de profondeur 40 consomme environ 1000 octets, la moitié de la puce : 25 octets par appel.
+## Pas de malloc
+- **Fragmentation** : après des jours, il reste 500 octets libres, mais aucun bloc de 50.
+- **Durée imprévisible.**
+- Que faire s'il échoue, à 3 h du matin, sans personne ?
+La règle du métier : tout réserver au départ. Pour des objets de taille fixe, on prépare un **bassin** de blocs. Et on évite la récursion.
+> **L'éditeur de liens est ton allié.** Avec des tableaux statiques, il annonce **à la compilation** que ça ne tient pas. Avec `malloc`, tu l'apprends chez le client.
+? Où vivent `static int n;` dans une fonction et `const char msg[]` global ? | `n` en SRAM, dans la zone à zéro, et garde sa valeur entre les appels. `msg` en flash sur ARM ; sur AVR, en SRAM **aussi**, sauf avec `PROGMEM`.
+? Fonction avec `char tampon[512]` en local, sur 2 Ko de SRAM. Avis ? | Un quart de la mémoire sur la pile, d'un coup, et peut-être dans une interruption. Mets-le en `static`, en sachant que la fonction n'est alors plus réentrante.
+# fixe | Virgule fixe | Calculer sans virgule flottante
+lead: Une petite puce met dix fois plus de temps à calculer en `float`. Pourtant, avec un peu d'organisation, les entiers suffisent.
+but: Convertir un filtre en virgule fixe.
+prep: Les types.
+## L'idée du centime
+Une caisse ne compte pas 12,34 euros, elle compte 1234 centimes. En binaire, on multiplie par une puissance de 2 : le format **Q8** multiplie par 256.
+= x_{Q8} = \text{arrondi}(x\times2^8)
+@sim qformat
+## Les règles
+- **Addition** : même format, rien à faire.
+- **Multiplication** : le résultat est en Q16. On le ramène par un décalage de 8. **Le calcul intermédiaire doit être deux fois plus large.**
+- Le format se choisit ainsi : assez de bits à gauche pour le maximum, tout le reste à droite pour la précision.
+@code 03_virgule_fixe.c
+Sur ATmega328P : 321 cycles en `float`, 61 en Q8, 33 si l'on choisit un coefficient de $1/8$, qui se réduit à un décalage. **Dix fois plus rapide**, pour un filtre qui rend le même service. Choisir ses coefficients en puissances de 2 est un vieux et bon réflexe.
+## Quand garder le float ?
+Sur un Cortex-M4F ou plus, une unité matérielle calcule en `float` en un ou quelques cycles : aucune raison de s'en priver. Attention, `1.0` est un `double`, calculé en logiciel. Écris `1.0f`.
+? Range −20 à 120 °C sur 16 bits signés. Quel format ? | 120 demande 7 bits à gauche, plus le signe. Il reste 8 bits : Q8, précision 1/256 = 0,004 °C.
+? En Q8, combien font 1,5 × 2,25 ? | $384\times576 = 221\,184$. Divisé par 256 : 864. $864/256 = 3{,}375$. Exact.
+# structures | Les octets | Structures, alignement, ordre des octets
+lead: Deux machines s'échangent une structure, octet par octet. L'une lit 1, l'autre 16 777 216. Personne n'a de bug. Elles ne rangent simplement pas les octets dans le même ordre.
+but: Échanger des données entre machines différentes.
+prep: La mémoire.
+@code 04_structures.c
+## Les trous
+Un processeur 32 bits préfère lire un nombre de 4 octets à une adresse multiple de 4. Le compilateur ajoute donc des **trous**. Range les champs **du plus grand au plus petit** : ici, 8 octets au lieu de 12.
+## L'ordre des octets
+`0x12345678` est rangé `78 56 34 12` sur un PC, un ARM ou un AVR (*little-endian*). Les réseaux envoient `12 34 56 78` (*big-endian*).
+> **Ne jamais envoyer une structure brute** sur un fil ou dans un fichier. Écris chaque champ, octet par octet, avec des décalages. C'est plus long, et cela marche partout, dans dix ans aussi.
+Pense aussi à mettre un **numéro de version** dans tes messages. Le jour où tu ajouteras un champ, tu te remercieras.
+? Taille de `struct { uint8_t a; uint16_t b; uint8_t c; }` sur ARM ? | 6 : un trou après a, un autre à la fin pour que des tableaux restent alignés.
+? Tu reçois `0x01 0x2C` en big-endian. Quelle valeur ? | $1\times256 + 44 = 300$.
+@part Des programmes solides | Réagir, partager, vérifier.
+# etats | Machines à états | Un programme qui sait où il en est
+lead: Une barrière est fermée, ou s'ouvre, ou est ouverte, ou se ferme. Jamais deux à la fois. Écrire cela clairement élimine la moitié des bugs.
+but: Dessiner puis programmer une machine à états.
+prep: Architecture.
+## Quatre éléments
+Des **états**, des **événements**, des **transitions**, des **actions**. Dessine d'abord : un rond par état, une flèche par transition. Puis pose la question qui compte : **que fait chaque événement dans chaque état ?**
+@table État | Badge | Voiture | Fin de course | Trop long
+FERMÉE | Ouvrir | | |
+OUVERTURE | | | → OUVERTE | → DÉFAUT
+OUVERTE | | Prolonge | | → FERMETURE
+FERMETURE | Rouvrir | **Rouvrir** | → FERMÉE | → DÉFAUT
+DÉFAUT | | | |
+@end
+Une case vide est une **décision**, pas un oubli. Sans ce tableau, on découvre les cas manquants chez le client.
+@code 05_etats.c
+- `pas` est appelée toutes les 100 ms et n'attend jamais. Le temps est un simple compteur.
+- Elle ne touche pas au matériel : elle reçoit des entrées, elle rend un ordre. On peut donc la tester sur un PC, avec un monde simulé.
+Suis la trace : à 9,9 s, une voiture passe pendant la fermeture, et la barrière remonte. À 25 s, le mécanisme se bloque : le défaut tombe après 5 s, moteur coupé.
+> **Le contraire** d'une machine à états, c'est une collection de drapeaux : `en_ouverture`, `attente`, `deja_ferme`. Avec 6 drapeaux, il y a 64 combinaisons, dont 59 n'ont aucun sens et arriveront quand même.
+? Ajoute un état ORDRE POMPIERS : ouverte en permanence. Quelles transitions ? | Depuis **tous** les états, y compris DÉFAUT si le moteur le permet. Sortie par une action humaine, vers OUVERTE. Vérifie qu'elle est prioritaire sur les autres.
+? Pourquoi ne pas quitter DÉFAUT tout seul après une minute ? | La cause est peut-être une personne coincée. Un défaut grave demande un humain.
+# partage | Le partage | Faire circuler des données
+lead: L'interruption produit, la boucle consomme. Entre les deux, une file d'attente qui n'a besoin d'aucun verrou, si l'on respecte une règle.
+but: Écrire un tampon circulaire correct.
+prep: Machines à états. Les interruptions du module Microcontrôleurs.
+## Le tampon circulaire
+@sim tampon
+Deux index avancent sans fin : `ecrit` et `lu`. Le modulo ramène au début du tableau.
+- **Vide** : `ecrit == lu`.
+- **Plein** : `ecrit - lu == N`.
+**La règle d'or** : un seul écrivain modifie `ecrit`, un seul lecteur modifie `lu`. Chacun ne fait que **regarder** l'index de l'autre. Aucun conflit n'est alors possible.
+@code 06_tampon.c
+On écrit la donnée **avant** de publier l'index. Sinon, le lecteur prendrait une case pas encore remplie. Sur une puce simple, `volatile` et le bon ordre suffisent. Sur un processeur à plusieurs cœurs, il faut les barrières mémoire (`release`, `acquire`), car il peut réordonner les écritures. Le test fait passer cinq millions de valeurs entre deux vrais fils d'exécution, sans une erreur.
+## Et quand c'est plein ?
+@table Donnée | Politique
+Octets d'une commande | Refuser le nouveau, et **compter** les pertes
+Mesure de position | Écraser l'ancienne : seule la dernière compte
+Journal d'erreurs | Garder les premières : la cause est au début
+@end
+Une perte silencieuse est une panne qu'on cherchera pendant une semaine. Compte-la.
+? Taille du tampon pour 115 200 bauds si la boucle peut prendre 5 ms ? | 11 520 octets/s × 0,005 = 58 octets. On prend 128, la puissance de 2 avec de la marge.
+? Deux interruptions écrivent dans le même tampon. Problème ? | Si l'une peut couper l'autre, elles écriront dans la même case. Un tampon chacune, ou un masquage.
+# integrite | L'intégrité | Ne pas croire ses propres données
+lead: Une mémoire s'use, un câble ramasse des parasites, un courant coupe au milieu d'une écriture. La bonne question n'est pas « si », mais « comment le saurai-je ? »
+but: Choisir un contrôle et savoir ce qu'il ne voit pas.
+prep: Les octets.
+@code 07_crc.c
+**Lis la troisième ligne.** Deux octets échangés : la somme ne le voit **jamais**, puisque $a+b = b+a$. Le CRC-16 les attrape tous. Pour des erreurs quelconques, il en laisse passer environ une sur 65 536.
+## Où mettre un contrôle ?
+- Sur chaque message reçu.
+- Sur les réglages sauvegardés (projet 2).
+- Sur le programme lui-même, vérifié au démarrage.
+## Détecter n'est pas protéger
+Un CRC protège du **hasard**, pas d'un attaquant : il peut recalculer le CRC. Contre lui, il faut une signature cryptographique. Un objet connecté doit au moins : refuser une mise à jour non signée, avoir un mot de passe unique par appareil, et fermer ses ports de débogage.
+> **Vérifier la vraisemblance** est le contrôle le moins cher : une température de 300 °C dans une chambre, une vitesse qui double en 10 ms. Un nombre valide n'est pas un nombre vrai.
+? Que faire d'une donnée dont le contrôle est faux ? | La jeter, garder la dernière bonne en notant son **âge**, demander une nouvelle, et passer en sécurité si cela dure.
+# tests | Les tests | Tester sans la carte
+lead: La carte n'est pas prête. Le moteur est cassé. Le bug n'arrive qu'à −10 °C. Teste quand même.
+but: Séparer la logique du matériel et choisir ses tests.
+prep: Architecture et Machines à états.
+## Le remplaçant
+On remplace le matériel par une imitation que l'on contrôle. Le projet 1 le fait avec un capteur I2C : on peut alors **provoquer** la panne qui n'arrive qu'une fois par an.
+## La pyramide
+@table Niveau | Où | Combien
+Fonction seule | PC | Des centaines, en une seconde
+Programme entier, monde simulé | PC | Des dizaines
+Vraie carte, monde simulé | Banc d'essai | Quelques-uns
+Vraie machine | Terrain | Peu, longs et chers
+@end
+## Quoi tester ?
+- Les **bords** : 0, 1, le maximum, le maximum plus un.
+- Les **pannes** : capteur absent, valeur figée, message coupé.
+- Le **temps** : que se passe-t-il au débordement du compteur, à 49,7 jours ? N'attends pas : démarre-le à $2^{32}-1000$.
+- Chaque **bug corrigé** : un test l'empêche de revenir.
+## Les outils gratuits
+`-Wall -Wextra` d'abord. `cppcheck` lit ton code. `-fsanitize=address,undefined` sur PC trouve les débordements de tableau en une exécution. Ce sont des heures gagnées pour quelques secondes.
+> **Déboguer sur carte** : une broche que l'on lève à l'entrée d'une fonction, et un analyseur logique à 10 €, montrent ce que `printf` cache. Car `printf` change le temps, et parfois le bug disparaît avec lui.
+? « Je ne peux pas tester ma régulation, il faut le moteur. » Réponse ? | Un moteur du premier ordre tient en une ligne de C. On teste la logique, les saturations et les pannes sur PC, puis les gains sur le vrai.
+# surete | La sûreté | Quand une erreur peut blesser
+lead: On ne peut pas empêcher toutes les pannes. On peut décider à l'avance de ce qui se passera quand elles arriveront.
+but: Mener une petite analyse de risques et choisir des protections.
+prep: L'intégrité.
+## L'état sûr
+Pour chaque système, une question : **dans quel état ne fait-il de mal à personne ?** Un chauffage : éteint. Un moteur : coupé. Mais un drone en vol : **surtout pas** coupé. Un frein : serré, donc un ressort serre et le courant desserre.
+On conçoit pour que la **perte d'énergie** mène à l'état sûr.
+## AMDEC, en miniature
+@table Panne | Effet | Gravité | Fréquence | Détection | Parade
+Capteur coupé | Chauffe sans fin | 5 | 3 | Valeur impossible | Coupure
+Transistor collé | Chauffe sans fin | 5 | 2 | **Aucune par programme** | Fusible thermique
+Programme bloqué | Imprévisible | 4 | 2 | Chien de garde | Redémarrage
+@end
+La deuxième ligne est la plus importante : **le logiciel ne peut pas se protéger d'un transistor mort.** Il faut une seconde barrière, indépendante.
+## Une règle : pas de point unique
+Aucune panne **seule** ne doit mener au danger. On ajoute donc de la diversité : deux capteurs différents, une coupure matérielle, un second processeur qui surveille.
+## Les normes
+IEC 61508 fixe quatre niveaux (SIL 1 à 4). Elle se décline : ISO 26262 pour l'automobile, IEC 62304 pour le médical, ISO 13849 pour les machines. Elles imposent surtout de **prouver** : exigences, tests, relectures. Ce cours t'y prépare, il ne remplace pas une certification.
+? Portail automatique : quel état sûr ? | Moteur coupé, portail débrayable à la main. Se fermer ou s'ouvrir tout seul peut blesser ou enfermer.
+? Deux capteurs identiques donnent la même mauvaise valeur. Comment est-ce possible ? | Une cause commune : même alimentation, même bus, même chaleur, même bug. D'où l'intérêt de deux technologies différentes.
+@part Projets | Trois programmes qui survivent aux pannes.
+# projet1 | Pilote de capteur | Projet 1 : un pilote qui avoue ses échecs
+lead: Un capteur sur un long fil, près d'un moteur. Parfois il ne répond pas, parfois il répond faux. Ton pilote doit rendre une bonne mesure, ou dire clairement qu'il n'en a pas.
+but: Écrire un pilote portable, testable et honnête.
+prep: Architecture, Intégrité, Tests.
+## 1. La frontière
+Le pilote ne connaît que trois fonctions : écrire, lire, attendre. On les lui **donne** dans une structure. Sur la carte, elles parlent au bus I2C. Ici, à un faux capteur. Pas une ligne du pilote ne change.
+@code projet1_pilote.c
+## 2. Les décisions
+- **Vérifier l'identité** au démarrage : un mauvais capteur soudé se voit tout de suite.
+- **Trois essais**, puis on renonce. Jamais une boucle infinie.
+- Le CRC d'abord, la vraisemblance ensuite.
+- En cas d'échec, la variable de l'appelant n'est **pas modifiée** : il ne peut pas utiliser une valeur fausse par accident.
+## 3. Lire le résultat
+Avec 10 % de coupures, trois essais suffisent dans 99,9 % des cas : $0{,}1^3 = 1$ pour mille. Avec 30 % de chaque panne, on perd 13 % des lectures. Mais la colonne du milieu reste à **zéro** : aucune valeur fausse acceptée, sur 400 000 lectures.
+## 4. Travaux
+- Ajoute un compteur d'échecs, et déclare le capteur mort après 10 échecs de suite.
+- Écris les trois fonctions pour ta carte.
+- Ajoute la panne « valeur figée » au faux capteur. Le pilote la voit-il ? Qui doit la voir ?
+# projet2 | Sauvegarde sûre | Projet 2 : survivre à une coupure de courant
+lead: L'utilisateur change un réglage. Au même instant, il débranche la prise. Au redémarrage, ta machine doit avoir l'ancien réglage ou le nouveau. Jamais un mélange des deux.
+but: Concevoir une écriture que l'on peut interrompre n'importe où.
+prep: Intégrité.
+## 1. Le problème
+Écrire 12 octets prend environ 40 ms en EEPROM. Une coupure au milieu laisse 5 octets neufs et 7 anciens : un gain de l'un avec une limite de l'autre.
+## 2. L'idée
+**Ne jamais écraser la seule bonne copie.** Deux pages. On écrit toujours dans la plus ancienne, avec un numéro qui augmente et un CRC en dernier. Au démarrage, on prend la page valide au plus grand numéro.
+@flow Lire::quelles pages sont valides ? | Choisir::la plus ancienne sera la cible | Écrire::données, puis CRC | Démarrer::la plus récente des valides gagne
+Si le courant coupe pendant l'écriture, le CRC est faux, et l'autre page est intacte.
+@code projet2_reglages.c
+## 3. Lire le résultat
+200 000 coupures, à un octet tiré au hasard. Une seule copie : **42 %** de réglages mélangés. Deux pages : **aucune perte**. C'est la même idée qui protège une base de données, ou la mise à jour d'un téléphone.
+Remarque la soustraction signée `(int32_t)(a - b) > 0` : elle reste juste même quand le numéro déborde.
+## 4. Mettre à jour un programme
+Deux emplacements, A et B. On écrit la nouvelle version dans celui qui dort, on vérifie sa signature, on bascule. Si elle ne démarre pas correctement, le chien de garde revient à l'ancienne. **Une mise à jour ratée ne doit jamais produire une brique.**
+## 5. Travaux
+- Passe à 8 pages pour diviser l'usure. Que faut-il changer ?
+- Que se passe-t-il si une page s'use au point de ne plus s'écrire ?
+# projet3 | Supervision | Projet 3 : injecter des pannes
+lead: Le programme marche. Tant mieux, ce n'est que la moitié du travail. Maintenant, casse tout, une chose à la fois, et chronomètre sa réaction.
+but: Écrire un superviseur et le valider par injection de pannes.
+prep: Machines à états, Sûreté.
+## 1. Le superviseur
+Toutes les 10 ms, il regarde les entrées et décide : arrêt, marche, ralenti, sécurité. La sécurité est **verrouillée** : seul un réarmement volontaire en sort.
+@code projet3_supervision.c
+## 2. Chaque surveillance a sa patience
+@table Surveillance | Délai | Pourquoi
+Surintensité | 50 ms | Le transistor chauffe vite
+Moteur bloqué | 500 ms | Un démarrage lourd est lent, sans être une panne
+Capteur figé | 200 ms | Une vraie mesure tremble toujours un peu
+Arrêt d'urgence | Aucun | Jamais d'attente
+Ordre perdu | 300 ms | Trois messages manqués
+@end
+Trop impatient, il arrête la machine pour un parasite, et l'on finira par le débrancher. Trop patient, il protège trop tard.
+## 3. Lire le résultat
+Chaque panne est détectée, avec sa cause. Le **parasite isolé** ne déclenche rien : c'est voulu. La surchauffe lente passe d'abord par un ralenti, une réponse plus douce qu'un arrêt.
+**Le détail qui sauve** : la condition sur la température est écrite `!(T > -20 && T < 100)`. Un capteur coupé donne parfois `NaN`, et toute comparaison avec `NaN` est **fausse**. Écrite dans l'autre sens, `T < -20 || T > 100`, elle laisserait passer.
+## 4. Travaux
+- Ajoute une panne double : capteur figé **et** ordre perdu.
+- Compte les fausses alarmes sur une heure simulée avec 1 % de parasites.
+- Écris le tableau AMDEC de ce moteur. Quelle panne le programme ne peut-il pas couvrir ?
+@part Réviser | Pour l'examen et pour plus tard.
+# examen | Examen corrigé | Un sujet d'examen, corrigé
+lead: Une serre automatique : température, humidité, pompe, ouvrants. Cherche avant d'ouvrir.
+but: Enchaîner les méthodes du cours.
+prep: Toutes les leçons.
+? 1. Écris deux exigences vérifiables pour la pompe. | « La pompe ne fonctionne jamais plus de 60 s de suite. » « Si le capteur de niveau est à sec, elle est coupée en moins de 500 ms. »
+? 2. Tâches : mesure 5 ms toutes les 100, régulation 2 ms toutes les 200, radio 80 ms toutes les 1000. Charge ? Problème ? | $5 + 1 + 8 = 14\,\%$. Charge faible, et la radio (80 ms) tient dans la période la plus courte (100 ms), mais avec 15 ms de marge seulement après une mesure. On la découpe.
+? 3. Température de −10 à 60 °C, sur 16 bits signés, pour une moyenne de 16 valeurs calculée sur 16 bits. Quel format ? | La somme atteint $16\times60 = 960$, soit 10 bits plus le signe : il reste 5 bits. Q5, précision 0,03 °C. Avec une somme sur 32 bits, Q9.
+? 4. `if (millis() > debut + 60000)` : quel bug, et quand ? | Au débordement de `debut + 60000`, vers 49,7 jours, la pompe s'arrête tout de suite. Écrire `millis() - debut > 60000`.
+? 5. Dessine la machine à états de la pompe, avec au moins deux défauts. | REPOS → (sol sec, réserve pleine) → ARROSAGE → (60 s ou sol humide) → PAUSE → (10 min) → REPOS. Depuis ARROSAGE : réserve vide → DÉFAUT NIVEAU ; courant nul → DÉFAUT POMPE.
+? 6. Quel est l'état sûr des ouvrants : ouverts ou fermés ? | Cela dépend : en été, ouverts, sinon les plantes cuisent ; en hiver ou par grand vent, fermés. L'état sûr se discute avec l'utilisateur et peut dépendre du contexte.
+? 7. Une trame : identifiant, température, humidité, CRC. Écris-la octet par octet pour 21,50 °C et 63 %. | 2150 = `0x0866`. Par exemple : `01 08 66 3F` puis le CRC. On précise l'ordre des octets, l'unité (centièmes) et la version dans la documentation.
+? 8. Le système redémarre deux fois par nuit. Démarche ? | Lire et enregistrer la **cause du reset** (registre `MCUSR` ou équivalent). Mesurer la pile. Surveiller l'alimentation au démarrage de la pompe. Dater les redémarrages et les comparer à l'activité.
+? 9. Quelle panne exige une protection matérielle ? | Le relais de pompe collé : le programme ordonne l'arrêt, rien ne se passe, la serre est inondée. Un second relais en série, ou une électrovanne normalement fermée.
+# memo | Formulaire | Formulaire et glossaire
+lead: L'essentiel, sur une page.
+but: Relire son projet avec les bonnes questions.
+prep: Rien.
+## Avant de livrer
+- Chaque attente a un délai maximal.
+- Chaque message reçu est contrôlé.
+- Chaque sortie dangereuse a un état sûr, atteint sans le programme.
+- La pile a été mesurée, et il reste au moins 30 % de marge.
+- La charge du processeur est sous 70 %.
+- Le chien de garde est actif, nourri à un seul endroit.
+- La cause du dernier redémarrage est enregistrée.
+- Le numéro de version peut être lu à distance.
+- Aucun avertissement du compilateur.
+- Les pannes ont été **provoquées**, pas seulement imaginées.
+## Formules
+@table Sujet | Formule
+Charge | $\sum C_i/T_i$
+Format Qn | $x\times2^n$, précision $2^{-n}$
+Tampon | débit × retard maximal, avec marge
+Échec après n essais | $p^n$
+CRC-16 | 1 erreur sur 65 536 non vue
+Usure | écritures ÷ (cycles × pages)
+@end
+## Glossaire
+@table Mot | Sens | En anglais
+Virgule fixe | Entiers avec une échelle implicite | fixed point
+Pilote | Code qui parle à un composant | driver
+Couche d'abstraction | Frontière avec le matériel | HAL
+Tampon circulaire | File d'attente dans un tableau | ring buffer
+État sûr | Où l'on se réfugie en cas de panne | safe state
+Injection de pannes | Provoquer une panne pour tester | fault injection
+Sérialiser | Transformer en suite d'octets | serialize
+Petit-boutiste | Octet faible d'abord | little-endian
+@end
